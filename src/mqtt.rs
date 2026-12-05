@@ -5,26 +5,42 @@
 //! Topics:
 //!   up-airquality/status                       online / offline (retained, last will)
 //!   up-airquality/<sensor>/state               latest reading as JSON (retained)
+//!   up-airquality/<sensor>/connection          online / offline: sensor connected to us (retained)
+//!   up-airquality/<sensor>/ring_brightness     ring LED brightness 0-100, last applied (retained)
+//!   up-airquality/<sensor>/ring_metric         CO2 / AQI, what the ring shows, last applied (retained)
+//!   up-airquality/<sensor>/<control>/set       commands: ring_brightness, ring_metric, locate
 //!   <prefix>/device/upaq_<sensor>/config       device discovery (retained)
 //!
 //! Discovery is re-sent after every (re)connect and whenever Home Assistant
 //! announces itself with `online` on `<prefix>/status`. Like the Postgres
 //! writer, this runs in its own task and never blocks the sensor connection.
 //!
+//! Commands go to the sensor through [`crate::control`]. The sensor never
+//! reports its settings, so the last applied values are kept as retained
+//! topics: they are read back from the broker at start and re-sent whenever
+//! the sensor reconnects (for example after a power cut or a factory reset).
+//!
 //! Plain `mqtt://` only for now: rumqttc 0.25's TLS support depends on a
 //! rustls-webpki release with open advisories (see Cargo.toml).
 
+use crate::control::{parse_brightness, Command, Controls, RingMetric};
 use crate::model::Reading;
 use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
 use rumqttc::{AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// (sensor id, reading)
-pub type Msg = (String, Reading);
+/// Events for the publisher.
+pub enum Msg {
+    /// A reading from sensor `id`.
+    Reading(String, Reading),
+    /// Sensor `id` connected to the console (true) or left (false).
+    Connection(String, bool),
+}
 
 /// Root of this program's own topics.
 const BASE: &str = "up-airquality";
@@ -62,6 +78,41 @@ const ENTITIES: [(&str, &str, Option<&str>, Option<&str>); 12] = [
     ("nox", "NOx index", None, None),
     ("vape", "Vape index", None, None),
 ];
+
+/// Control topic leaves (see the module docs).
+const RING_BRIGHTNESS: &str = "ring_brightness";
+const RING_METRIC: &str = "ring_metric";
+const LOCATE: &str = "locate";
+
+/// Last applied settings for one sensor.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Settings {
+    brightness: Option<u8>,
+    metric: Option<RingMetric>,
+}
+
+impl Settings {
+    /// Commands that re-apply these settings.
+    fn commands(&self) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        if let Some(b) = self.brightness {
+            cmds.push(Command::RingBrightness(b));
+        }
+        if let Some(m) = self.metric {
+            cmds.push(Command::RingMetric(m));
+        }
+        cmds
+    }
+}
+
+/// The retained topic leaf and payload recording a command's new setting.
+fn setting_state(cmd: Command) -> Option<(&'static str, String)> {
+    match cmd {
+        Command::RingBrightness(b) => Some((RING_BRIGHTNESS, b.to_string())),
+        Command::RingMetric(m) => Some((RING_METRIC, m.label().to_string())),
+        Command::Locate => None,
+    }
+}
 
 /// A parsed `mqtt://` broker URL.
 #[derive(Debug, PartialEq)]
@@ -109,8 +160,25 @@ fn slug(id: &str) -> String {
         .collect()
 }
 
+fn topic(id: &str, leaf: &str) -> String {
+    format!("{BASE}/{}/{leaf}", slug(id))
+}
+
 fn state_topic(id: &str) -> String {
-    format!("{BASE}/{}/state", slug(id))
+    topic(id, "state")
+}
+
+/// Split one of our own topics into (sensor slug, leaf, is a `/set` command).
+fn parse_topic(topic: &str) -> Option<(&str, &str, bool)> {
+    let rest = topic.strip_prefix(BASE)?.strip_prefix('/')?;
+    let mut parts = rest.split('/');
+    let (sensor, leaf) = (parts.next()?, parts.next()?);
+    let set = match parts.next() {
+        None => false,
+        Some("set") => true,
+        Some(_) => return None,
+    };
+    parts.next().is_none().then_some((sensor, leaf, set))
 }
 
 /// `aa:bb:cc:dd:ee:ff` when the sensor id is a MAC (12 hex digits).
@@ -155,6 +223,59 @@ fn discovery(prefix: &str, id: &str) -> (String, Value) {
         }
         components.insert(key.to_string(), c);
     }
+    // Controls only work while the sensor is connected to us.
+    let available = json!([
+        { "topic": format!("{BASE}/status") },
+        { "topic": topic(id, "connection") },
+    ]);
+    components.insert(
+        RING_BRIGHTNESS.to_string(),
+        json!({
+            "platform": "number",
+            "unique_id": format!("{object_id}_{RING_BRIGHTNESS}"),
+            "name": "Ring brightness",
+            "icon": "mdi:brightness-6",
+            "entity_category": "config",
+            "min": 0,
+            "max": 100,
+            "step": 1,
+            "mode": "slider",
+            "unit_of_measurement": "%",
+            "state_topic": topic(id, RING_BRIGHTNESS),
+            "command_topic": topic(id, &format!("{RING_BRIGHTNESS}/set")),
+            "availability": available,
+            "availability_mode": "all",
+        }),
+    );
+    components.insert(
+        RING_METRIC.to_string(),
+        json!({
+            "platform": "select",
+            "unique_id": format!("{object_id}_{RING_METRIC}"),
+            "name": "Ring shows",
+            "icon": "mdi:led-on",
+            "entity_category": "config",
+            "options": RingMetric::ALL.map(RingMetric::label),
+            "state_topic": topic(id, RING_METRIC),
+            "command_topic": topic(id, &format!("{RING_METRIC}/set")),
+            "availability": available,
+            "availability_mode": "all",
+        }),
+    );
+    components.insert(
+        LOCATE.to_string(),
+        json!({
+            "platform": "button",
+            "unique_id": format!("{object_id}_{LOCATE}"),
+            "name": "Locate",
+            "icon": "mdi:crosshairs-gps",
+            "entity_category": "config",
+            "command_topic": topic(id, &format!("{LOCATE}/set")),
+            "payload_press": "PRESS",
+            "availability": available,
+            "availability_mode": "all",
+        }),
+    );
     let payload = json!({
         "device": device,
         "origin": {
@@ -170,8 +291,8 @@ fn discovery(prefix: &str, id: &str) -> (String, Value) {
 }
 
 /// Start the publisher. Fails only on a malformed URL; broker outages are
-/// retried in the background.
-pub fn spawn(url: &str, prefix: String) -> Result<mpsc::Sender<Msg>> {
+/// retried in the background. Commands received over MQTT go to `controls`.
+pub fn spawn(url: &str, prefix: String, controls: Arc<Controls>) -> Result<mpsc::Sender<Msg>> {
     let broker = parse_url(url)?;
     let client_id = format!(
         "up-airquality-{}",
@@ -196,7 +317,7 @@ pub fn spawn(url: &str, prefix: String) -> Result<mpsc::Sender<Msg>> {
     );
     let (client, eventloop) = AsyncClient::new(opts, 64);
     let (tx, rx) = mpsc::channel::<Msg>(256);
-    tokio::spawn(run(client, eventloop, rx, prefix));
+    tokio::spawn(run(client, eventloop, rx, prefix, controls));
     Ok(tx)
 }
 
@@ -205,9 +326,14 @@ async fn run(
     mut eventloop: EventLoop,
     mut rx: mpsc::Receiver<Msg>,
     prefix: String,
+    controls: Arc<Controls>,
 ) {
     let ha_status = format!("{prefix}/status");
     let mut latest: BTreeMap<String, Reading> = BTreeMap::new();
+    // Sensor ids by topic slug (commands arrive addressed by slug).
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    // Last applied settings by slug, from the retained topics.
+    let mut settings: BTreeMap<String, Settings> = BTreeMap::new();
     let mut backoff = Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -217,6 +343,9 @@ async fn run(
                     backoff = Duration::from_secs(1);
                     let _ = client.try_publish(format!("{BASE}/status"), QoS::AtLeastOnce, true, "online");
                     let _ = client.try_subscribe(&ha_status, QoS::AtLeastOnce);
+                    for leaf in ["+/set", RING_BRIGHTNESS, RING_METRIC] {
+                        let _ = client.try_subscribe(format!("{BASE}/+/{leaf}"), QoS::AtLeastOnce);
+                    }
                     for (id, reading) in &latest {
                         announce(&client, &prefix, id);
                         publish_state(&client, id, reading);
@@ -231,6 +360,9 @@ async fn run(
                         publish_state(&client, id, reading);
                     }
                 }
+                Ok(Event::Incoming(Packet::Publish(p))) => {
+                    on_publish(&client, &controls, &ids, &mut settings, &p.topic, &p.payload);
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "MQTT connection failed; retrying in {backoff:?}");
@@ -239,15 +371,91 @@ async fn run(
                 }
             },
             msg = rx.recv() => match msg {
-                Some((id, reading)) => {
+                Some(Msg::Reading(id, reading)) => {
                     if !latest.contains_key(&id) {
                         announce(&client, &prefix, &id);
                     }
                     publish_state(&client, &id, &reading);
+                    ids.insert(slug(&id), id.clone());
                     latest.insert(id, reading);
+                }
+                Some(Msg::Connection(id, connected)) => {
+                    let payload = if connected { "online" } else { "offline" };
+                    if let Err(e) = client.try_publish(topic(&id, "connection"), QoS::AtLeastOnce, true, payload) {
+                        tracing::debug!(error = %e, "MQTT connection state not queued");
+                    }
+                    let key = slug(&id);
+                    ids.insert(key.clone(), id.clone());
+                    if connected {
+                        let cmds = settings.get(&key).map(Settings::commands).unwrap_or_default();
+                        if !cmds.is_empty() {
+                            tracing::info!(sensor = %id, "re-applying ring LED settings");
+                            tokio::spawn(apply(client.clone(), controls.clone(), id, cmds));
+                        }
+                    }
                 }
                 None => break,
             },
+        }
+    }
+}
+
+/// A message on one of our own topics: a retained setting (remember it) or a
+/// command (send it to the sensor).
+fn on_publish(
+    client: &AsyncClient,
+    controls: &Arc<Controls>,
+    ids: &BTreeMap<String, String>,
+    settings: &mut BTreeMap<String, Settings>,
+    topic: &str,
+    payload: &[u8],
+) {
+    let Some((sensor, leaf, set)) = parse_topic(topic) else {
+        return;
+    };
+    let payload = String::from_utf8_lossy(payload);
+    if !set {
+        let s = settings.entry(sensor.to_string()).or_default();
+        match leaf {
+            RING_BRIGHTNESS => s.brightness = parse_brightness(&payload),
+            RING_METRIC => s.metric = RingMetric::from_label(&payload),
+            _ => {}
+        }
+        return;
+    }
+    let cmd = match leaf {
+        RING_BRIGHTNESS => parse_brightness(&payload).map(Command::RingBrightness),
+        RING_METRIC => RingMetric::from_label(&payload).map(Command::RingMetric),
+        LOCATE => Some(Command::Locate),
+        _ => None,
+    };
+    let Some(cmd) = cmd else {
+        tracing::warn!(%topic, %payload, "ignoring invalid command");
+        return;
+    };
+    let Some(id) = ids.get(sensor) else {
+        tracing::warn!(%topic, "command for a sensor that has not connected");
+        return;
+    };
+    tokio::spawn(apply(
+        client.clone(),
+        controls.clone(),
+        id.clone(),
+        vec![cmd],
+    ));
+}
+
+/// Send commands to sensor `id` in turn, recording each applied setting.
+async fn apply(client: AsyncClient, controls: Arc<Controls>, id: String, cmds: Vec<Command>) {
+    for cmd in cmds {
+        match controls.send(&id, cmd).await {
+            Ok(()) => {
+                tracing::info!(sensor = %id, ?cmd, "command applied");
+                if let Some((leaf, value)) = setting_state(cmd) {
+                    let _ = client.try_publish(topic(&id, leaf), QoS::AtLeastOnce, true, value);
+                }
+            }
+            Err(e) => tracing::warn!(sensor = %id, ?cmd, error = %e, "command failed"),
         }
     }
 }
@@ -304,7 +512,7 @@ mod tests {
         assert!(p["origin"]["name"].is_string());
 
         let c = p["components"].as_object().unwrap();
-        assert_eq!(c.len(), 12);
+        assert_eq!(c.len(), 15);
         let co2 = &c["co2"];
         assert_eq!(co2["platform"], "sensor");
         assert_eq!(co2["device_class"], "carbon_dioxide");
@@ -318,7 +526,81 @@ mod tests {
 
         let ids: std::collections::BTreeSet<_> =
             c.values().map(|v| v["unique_id"].to_string()).collect();
-        assert_eq!(ids.len(), 12, "unique_ids must be unique");
+        assert_eq!(ids.len(), 15, "unique_ids must be unique");
+    }
+
+    #[test]
+    fn discovery_includes_controls() {
+        let (_, p) = discovery("homeassistant", "02AABBCCDDEE");
+        let c = &p["components"];
+        let b = &c["ring_brightness"];
+        assert_eq!(b["platform"], "number");
+        assert_eq!(
+            b["state_topic"],
+            "up-airquality/02aabbccddee/ring_brightness"
+        );
+        assert_eq!(
+            b["command_topic"],
+            "up-airquality/02aabbccddee/ring_brightness/set"
+        );
+        assert_eq!(b["max"], 100);
+        assert_eq!(c["ring_metric"]["options"], json!(["CO2", "AQI"]));
+        assert_eq!(
+            c["locate"]["command_topic"],
+            "up-airquality/02aabbccddee/locate/set"
+        );
+        for key in ["ring_brightness", "ring_metric", "locate"] {
+            assert_eq!(c[key]["entity_category"], "config", "{key}");
+            assert_eq!(c[key]["availability_mode"], "all", "{key}");
+            assert_eq!(
+                c[key]["availability"][1]["topic"], "up-airquality/02aabbccddee/connection",
+                "{key}"
+            );
+        }
+        // Readings keep the device-level availability (bridge status only).
+        assert!(c["co2"].get("availability").is_none());
+    }
+
+    #[test]
+    fn parses_own_topics() {
+        assert_eq!(
+            parse_topic("up-airquality/02aabbccddee/ring_brightness/set"),
+            Some(("02aabbccddee", "ring_brightness", true))
+        );
+        assert_eq!(
+            parse_topic("up-airquality/02aabbccddee/ring_metric"),
+            Some(("02aabbccddee", "ring_metric", false))
+        );
+        for other in [
+            "up-airquality/status",
+            "up-airquality/a/b/get",
+            "up-airquality/a/b/set/x",
+            "homeassistant/status",
+            "up-airqualityx/a/b",
+        ] {
+            assert_eq!(parse_topic(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn settings_reapply_what_was_set() {
+        assert!(Settings::default().commands().is_empty());
+        let s = Settings {
+            brightness: Some(30),
+            metric: Some(RingMetric::Aqi),
+        };
+        assert_eq!(
+            s.commands(),
+            vec![
+                Command::RingBrightness(30),
+                Command::RingMetric(RingMetric::Aqi)
+            ]
+        );
+        assert_eq!(
+            setting_state(Command::RingBrightness(30)),
+            Some(("ring_brightness", "30".to_string()))
+        );
+        assert_eq!(setting_state(Command::Locate), None);
     }
 
     #[test]

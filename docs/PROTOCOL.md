@@ -131,7 +131,20 @@ received a live `readingEvent` stream. Resolved:
   `pm2p5,pm10p0,voc,nox,vape` (PM1/PM4/tvoc may be omitted). Emitted every few
   seconds.
 
+## 5. Console → device requests (confirmed live 2026-12-05, firmware 1.0.12)
+Sent over the open connection with head
+`{"timestamp":ms,"id":"<uuid>","type":"request","action":"…"}`; the device
+answers with `type:"response"` and the same `id`, with `errorCode`/`error` in
+the head and an empty body.
+- `locate` body `{"isIndicatorEnabled":true,"duration":<ms>}` →
+  `errorCode 0`, `"Success [0]"`; the status LED blinks.
+- `setConfig` body `{"ringLedBrightness":<0-100>}` or `{"ringLedMetric":<0|1>}`
+  (0 = CO2, 1 = AQI) → `errorCode -61`, `"error":" [195]"`, **and the change is
+  applied** (the ring dims at once). So -61 means success for `setConfig`.
+- In CO2 mode the ring is green below ~800 ppm, yellow to ~1200 ppm and orange
+  above (seen while CO2 fell from ~1950 ppm).
+
 ### Still open
 - `/api/adopt` vs `/api/adopt/layer3` body differences (we used `/api/adopt`).
 - Reconnect path (`x-mode:1`/`x-key`) not yet exercised.
-- Console→device actions (`setConfig`, `locate`, `factoryReset`, …) not yet sent.
+- Other console→device actions (`setRingLedColor`, `factoryReset`, …) not yet sent.
