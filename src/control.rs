@@ -133,8 +133,25 @@ impl Controls {
             .is_some_and(|tx| !tx.is_closed())
     }
 
-    /// Send `cmd` to sensor `id` and wait for it to be accepted.
+    /// Send `cmd` to sensor `id` and wait for it to be accepted. The timeout
+    /// covers queueing as well as the sensor's answer.
     pub async fn send(&self, id: &str, cmd: Command) -> Result<()> {
+        let (action, body) = cmd.request();
+        let head = tokio::time::timeout(REQUEST_TIMEOUT, self.request(id, action, body))
+            .await
+            .with_context(|| format!("no response from sensor {id} to {action}"))??;
+        if !accepted(action, &head) {
+            bail!(
+                "sensor {id} rejected {action}: {} {}",
+                head.get("errorCode").unwrap_or(&Value::Null),
+                head.get("error").unwrap_or(&Value::Null)
+            );
+        }
+        Ok(())
+    }
+
+    /// Hand one request to the connection for `id` and wait for the response head.
+    async fn request(&self, id: &str, action: &'static str, body: Value) -> Result<Value> {
         let tx = self
             .links
             .lock()
@@ -142,7 +159,6 @@ impl Controls {
             .get(id)
             .cloned()
             .with_context(|| format!("sensor {id} is not connected"))?;
-        let (action, body) = cmd.request();
         let (reply, rx) = oneshot::channel();
         tx.send(Request {
             action,
@@ -152,18 +168,8 @@ impl Controls {
         .await
         .ok()
         .with_context(|| format!("sensor {id} disconnected"))?;
-        let head = tokio::time::timeout(REQUEST_TIMEOUT, rx)
-            .await
-            .with_context(|| format!("no response from sensor {id} to {action}"))?
-            .with_context(|| format!("sensor {id} disconnected before answering"))??;
-        if !accepted(action, &head) {
-            bail!(
-                "sensor {id} rejected {action}: {} {}",
-                head.get("errorCode").unwrap_or(&Value::Null),
-                head.get("error").unwrap_or(&Value::Null)
-            );
-        }
-        Ok(())
+        rx.await
+            .with_context(|| format!("sensor {id} disconnected before answering"))?
     }
 }
 

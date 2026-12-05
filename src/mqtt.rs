@@ -84,6 +84,12 @@ const RING_BRIGHTNESS: &str = "ring_brightness";
 const RING_METRIC: &str = "ring_metric";
 const LOCATE: &str = "locate";
 
+/// Commands waiting to be sent; more than this and new ones are dropped.
+const COMMAND_QUEUE: usize = 32;
+
+/// Commands for one sensor: (sensor id, commands in order).
+type Commands = (String, Vec<Command>);
+
 /// Last applied settings for one sensor.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Settings {
@@ -334,6 +340,10 @@ async fn run(
     let mut ids: BTreeMap<String, String> = BTreeMap::new();
     // Last applied settings by slug, from the retained topics.
     let mut settings: BTreeMap<String, Settings> = BTreeMap::new();
+    // One worker sends every command, so they reach the sensor in the order
+    // they arrived.
+    let (commands, queue) = mpsc::channel::<Commands>(COMMAND_QUEUE);
+    tokio::spawn(send_commands(client.clone(), controls.clone(), queue));
     let mut backoff = Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -361,7 +371,10 @@ async fn run(
                     }
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) => {
-                    on_publish(&client, &controls, &ids, &mut settings, &p.topic, &p.payload);
+                    let connected = |id: &str| controls.is_connected(id);
+                    if let Some(work) = on_publish(&ids, &mut settings, connected, &p.topic, &p.payload, p.retain) {
+                        queue_commands(&commands, work);
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -390,7 +403,7 @@ async fn run(
                         let cmds = settings.get(&key).map(Settings::commands).unwrap_or_default();
                         if !cmds.is_empty() {
                             tracing::info!(sensor = %id, "re-applying ring LED settings");
-                            tokio::spawn(apply(client.clone(), controls.clone(), id, cmds));
+                            queue_commands(&commands, (id, cmds));
                         }
                     }
                 }
@@ -400,28 +413,43 @@ async fn run(
     }
 }
 
-/// A message on one of our own topics: a retained setting (remember it) or a
-/// command (send it to the sensor).
+/// A message on one of our own topics. A retained setting is remembered; a
+/// command is returned for sending, as is a retained setting that arrived after
+/// its sensor connected (it missed the re-apply on connect).
 fn on_publish(
-    client: &AsyncClient,
-    controls: &Arc<Controls>,
     ids: &BTreeMap<String, String>,
     settings: &mut BTreeMap<String, Settings>,
+    connected: impl Fn(&str) -> bool,
     topic: &str,
     payload: &[u8],
-) {
-    let Some((sensor, leaf, set)) = parse_topic(topic) else {
-        return;
-    };
+    retain: bool,
+) -> Option<Commands> {
+    let (sensor, leaf, set) = parse_topic(topic)?;
     let payload = String::from_utf8_lossy(payload);
     if !set {
         let s = settings.entry(sensor.to_string()).or_default();
-        match leaf {
-            RING_BRIGHTNESS => s.brightness = parse_brightness(&payload),
-            RING_METRIC => s.metric = RingMetric::from_label(&payload),
-            _ => {}
-        }
-        return;
+        let first = match leaf {
+            RING_BRIGHTNESS => {
+                let first = s.brightness.is_none();
+                s.brightness = parse_brightness(&payload);
+                first.then_some(s.brightness?).map(Command::RingBrightness)
+            }
+            RING_METRIC => {
+                let first = s.metric.is_none();
+                s.metric = RingMetric::from_label(&payload);
+                first.then_some(s.metric?).map(Command::RingMetric)
+            }
+            _ => None,
+        };
+        // Our own state updates come back with the retain flag clear; only a
+        // stored value delivered on subscribe can be one the sensor lacks.
+        let id = ids.get(sensor).filter(|id| retain && connected(id))?;
+        return first.map(|cmd| (id.clone(), vec![cmd]));
+    }
+    if retain {
+        // A retained command would replay on every reconnect.
+        tracing::warn!(%topic, "ignoring retained command");
+        return None;
     }
     let cmd = match leaf {
         RING_BRIGHTNESS => parse_brightness(&payload).map(Command::RingBrightness),
@@ -431,31 +459,38 @@ fn on_publish(
     };
     let Some(cmd) = cmd else {
         tracing::warn!(%topic, %payload, "ignoring invalid command");
-        return;
+        return None;
     };
     let Some(id) = ids.get(sensor) else {
         tracing::warn!(%topic, "command for a sensor that has not connected");
-        return;
+        return None;
     };
-    tokio::spawn(apply(
-        client.clone(),
-        controls.clone(),
-        id.clone(),
-        vec![cmd],
-    ));
+    Some((id.clone(), vec![cmd]))
 }
 
-/// Send commands to sensor `id` in turn, recording each applied setting.
-async fn apply(client: AsyncClient, controls: Arc<Controls>, id: String, cmds: Vec<Command>) {
-    for cmd in cmds {
-        match controls.send(&id, cmd).await {
-            Ok(()) => {
-                tracing::info!(sensor = %id, ?cmd, "command applied");
-                if let Some((leaf, value)) = setting_state(cmd) {
-                    let _ = client.try_publish(topic(&id, leaf), QoS::AtLeastOnce, true, value);
+fn queue_commands(queue: &mpsc::Sender<Commands>, work: Commands) {
+    if let Err(e) = queue.try_send(work) {
+        tracing::warn!(error = %e, "command queue full; dropping command");
+    }
+}
+
+/// Send queued commands one at a time, publishing each applied setting.
+async fn send_commands(
+    client: AsyncClient,
+    controls: Arc<Controls>,
+    mut queue: mpsc::Receiver<Commands>,
+) {
+    while let Some((id, cmds)) = queue.recv().await {
+        for cmd in cmds {
+            match controls.send(&id, cmd).await {
+                Ok(()) => {
+                    tracing::info!(sensor = %id, ?cmd, "command applied");
+                    if let Some((leaf, value)) = setting_state(cmd) {
+                        let _ = client.try_publish(topic(&id, leaf), QoS::AtLeastOnce, true, value);
+                    }
                 }
+                Err(e) => tracing::warn!(sensor = %id, ?cmd, error = %e, "command failed"),
             }
-            Err(e) => tracing::warn!(sensor = %id, ?cmd, error = %e, "command failed"),
         }
     }
 }
@@ -580,6 +615,65 @@ mod tests {
         ] {
             assert_eq!(parse_topic(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn handles_commands_and_retained_settings() {
+        let ids = BTreeMap::from([("1c0b8b232f6d".to_string(), "1C0B8B232F6D".to_string())]);
+        let id = || "1C0B8B232F6D".to_string();
+        let mut settings = BTreeMap::new();
+        let on = |_: &str| true;
+        let off = |_: &str| false;
+        let t = |leaf: &str| format!("up-airquality/1c0b8b232f6d/{leaf}");
+
+        // Commands are sent; retained or invalid ones and unknown sensors are not.
+        let set = t("ring_brightness/set");
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &set, b"40", false),
+            Some((id(), vec![Command::RingBrightness(40)]))
+        );
+        assert_eq!(on_publish(&ids, &mut settings, on, &set, b"40", true), None);
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &set, b"400", false),
+            None
+        );
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &t("locate/set"), b"PRESS", true),
+            None
+        );
+        let other = "up-airquality/aabbccddeeff/locate/set";
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, other, b"PRESS", false),
+            None
+        );
+
+        // A stored setting delivered on subscribe is applied if its sensor is
+        // already connected, once; otherwise it waits for the connect.
+        let state = t("ring_metric");
+        assert_eq!(
+            on_publish(&ids, &mut settings, off, &state, b"AQI", true),
+            None
+        );
+        assert_eq!(settings["1c0b8b232f6d"].metric, Some(RingMetric::Aqi));
+        let mut settings = BTreeMap::new();
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &state, b"AQI", true),
+            Some((id(), vec![Command::RingMetric(RingMetric::Aqi)]))
+        );
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &state, b"CO2", true),
+            None
+        );
+        assert_eq!(settings["1c0b8b232f6d"].metric, Some(RingMetric::Co2));
+
+        // Our own state update coming back (retain flag clear) is only stored.
+        let mut settings = BTreeMap::new();
+        let state = t("ring_brightness");
+        assert_eq!(
+            on_publish(&ids, &mut settings, on, &state, b"40", false),
+            None
+        );
+        assert_eq!(settings["1c0b8b232f6d"].brightness, Some(40));
     }
 
     #[test]

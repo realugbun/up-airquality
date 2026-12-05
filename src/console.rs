@@ -243,11 +243,16 @@ async fn converse(
 ) -> Result<()> {
     let mut pending = Pending::new();
     let mut announced = false;
+    // Only traffic from the sensor moves the deadline; our own requests don't.
+    let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
     loop {
         tokio::select! {
-            next = tokio::time::timeout(IDLE_TIMEOUT, ws.next()) => {
+            next = tokio::time::timeout_at(deadline, ws.next()) => {
                 let msg = match next {
-                    Ok(Some(msg)) => msg,
+                    Ok(Some(msg)) => {
+                        deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+                        msg
+                    }
                     Ok(None) => break,
                     Err(_) => {
                         tracing::warn!(%peer, "no messages for {IDLE_TIMEOUT:?}; closing");
