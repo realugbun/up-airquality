@@ -230,8 +230,8 @@ async fn handle_conn(
     result
 }
 
-/// Pending console -> device requests, by request id.
-type Pending = HashMap<String, oneshot::Sender<Result<serde_json::Value>>>;
+/// Pending console -> device requests, by request id: (action, reply).
+type Pending = HashMap<String, (&'static str, oneshot::Sender<Result<serde_json::Value>>)>;
 
 /// Read device messages and send queued requests until the connection ends.
 async fn converse(
@@ -306,8 +306,8 @@ async fn send_request(
     }
     tracing::info!(sensor = %id, action = req.action, body = %req.body, "sent request");
     // Requests whose caller gave up (timed out) are dropped here.
-    pending.retain(|_, reply| !reply.is_closed());
-    pending.insert(req_id, req.reply);
+    pending.retain(|_, (_, reply)| !reply.is_closed());
+    pending.insert(req_id, (req.action, req.reply));
     Ok(())
 }
 
@@ -327,7 +327,7 @@ async fn on_binary(
     tracing::debug!(head = %msg.head, "rx");
 
     if msg.msg_type() == Some("response") {
-        if let Some(reply) = msg.id().and_then(|req_id| pending.remove(req_id)) {
+        if let Some((action, reply)) = msg.id().and_then(|req_id| pending.remove(req_id)) {
             tracing::info!(sensor = %id, action, head = %msg.head, "response");
             let _ = reply.send(Ok(msg.head));
             return Ok(());
@@ -354,6 +354,10 @@ async fn on_binary(
         }
         (_, "alertEvent") | ("alertEvent", _) => {
             println!("ALERT    {}", msg.body);
+        }
+        // The status LED starting/stopping after a locate request.
+        (_, "locateEvent") => {
+            tracing::debug!(sensor = %id, body = %msg.body, "locate event");
         }
         _ => {
             if msg.msg_type() == Some("request") {

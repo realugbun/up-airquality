@@ -139,8 +139,10 @@ the head and an empty body.
 - `locate` body `{"isIndicatorEnabled":true,"duration":<ms>}` →
   `errorCode 0`, `"Success [0]"`; the status LED blinks.
 - `setConfig` body `{"ringLedBrightness":<0-100>}` or `{"ringLedMetric":<0|1>}`
-  (0 = CO2, 1 = AQI) → `errorCode -61`, `"error":" [195]"`, **and the change is
-  applied** (the ring dims at once). So -61 means success for `setConfig`.
+  (0 = CO2, 1 = AQI) → `errorCode -61`, `"error":" [195]"` on every call seen
+  so far. The change is reported to apply regardless (firmware 1.0.19),
+  so the bridge treats -61 as success for `setConfig` only. A distinct error
+  for a rejected value has not been seen yet.
 - In CO2 mode the ring is green below ~800 ppm, yellow to ~1200 ppm and orange
   above (seen while CO2 fell from ~1950 ppm).
 
