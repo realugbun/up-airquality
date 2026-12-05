@@ -243,6 +243,7 @@ async fn converse(
 ) -> Result<()> {
     let mut pending = Pending::new();
     let mut announced = false;
+    let mut clock_set = false;
     // Only traffic from the sensor moves the deadline; our own requests don't.
     let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
     loop {
@@ -261,7 +262,7 @@ async fn converse(
                 };
                 match msg.context("ws read")? {
                     Message::Binary(buf) => {
-                        if let Err(e) = on_binary(ws, &buf, id, peer, state, &mut pending).await {
+                        if let Err(e) = on_binary(ws, &buf, id, peer, state, &mut pending, &mut clock_set).await {
                             tracing::warn!(%peer, error = %e, "handling message");
                         }
                         // Report the sensor as connected once it has talked
@@ -317,13 +318,20 @@ async fn send_request(
 }
 
 /// Head of a response to a device request. The device ignores a response
-/// without a success code: a `timeSync` answer lacking one leaves its clock at
-/// 1970, and night mode never starts.
+/// without a success code: a `timeSync` answer lacking one leaves its clock
+/// unset (1970), and night mode never starts.
 fn response_head(id: &str, action: &str) -> serde_json::Value {
+    let mut head = ack_head(id, action);
+    head["errorCode"] = serde_json::json!(0);
+    head["error"] = serde_json::json!("Success [0]");
+    head
+}
+
+/// A response head without a success code, which the device ignores.
+fn ack_head(id: &str, action: &str) -> serde_json::Value {
     serde_json::json!({
         "timestamp": now_ms(), "id": id,
         "type": "response", "action": action,
-        "errorCode": 0, "error": "Success [0]",
     })
 }
 
@@ -336,6 +344,7 @@ async fn on_binary(
     peer: &SocketAddr,
     state: &Arc<Metrics>,
     pending: &mut Pending,
+    clock_set: &mut bool,
 ) -> Result<()> {
     let msg = decode_message(buf)?;
     let action = msg.action().unwrap_or("");
@@ -354,7 +363,19 @@ async fn on_binary(
         ("timeSync", _) | (_, "timeSync") => {
             let t0 = msg.body.get("t0").cloned().unwrap_or(serde_json::json!(0));
             let now = now_ms();
-            let head = response_head(msg.id().unwrap_or(""), "timeSync");
+            // The device asks again after every setConfig. Only the first
+            // answer per connection sets its clock: when answers to a burst of
+            // requests are applied, the device clock can step back while a
+            // later request is in flight, its round trip comes out negative,
+            // and the clock jumps ~2^63 us ahead (seen on 1.0.12). Later
+            // requests get an answer it ignores.
+            let req_id = msg.id().unwrap_or("");
+            let head = if *clock_set {
+                ack_head(req_id, "timeSync")
+            } else {
+                *clock_set = true;
+                response_head(req_id, "timeSync")
+            };
             let body = serde_json::json!({ "t0": t0, "t1": now, "t2": now });
             ws.send(Message::Binary(encode_message(&head, &body)?))
                 .await?;

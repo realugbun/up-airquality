@@ -429,7 +429,7 @@ async fn run(
                     backoff = Duration::from_secs(1);
                     let _ = client.try_publish(format!("{BASE}/status"), QoS::AtLeastOnce, true, "online");
                     let _ = client.try_subscribe(&ha_status, QoS::AtLeastOnce);
-                    for leaf in ["+/set", RING_BRIGHTNESS, RING_METRIC] {
+                    for leaf in ["+/set", RING_BRIGHTNESS, RING_METRIC, NIGHT_MODE] {
                         let _ = client.try_subscribe(format!("{BASE}/+/{leaf}"), QoS::AtLeastOnce);
                     }
                     for (id, reading) in &latest {
