@@ -120,9 +120,13 @@ received a live `readingEvent` stream. Resolved:
   completed the handshake.
 - **No `fingerprint` pinning needed.** We sent no `fingerprint` in `/api/adopt`
   and the device connected fine.
-- **`timeSync`**: device sends it right after connect; our response
-  `{t0,t1,t2}` (echoing id, `type:"response"`, `action:"timeSync"`) was accepted
-  (no re-request loop).
+- **`timeSync`**: device sends it right after connect, `t0` = its wall clock in
+  ms. Answer `{t0,t1,t2}` (ms, echoing id, `type:"response"`,
+  `action:"timeSync"`) **with `"errorCode":0,"error":"Success [0]"` in the
+  head**. Without the success code the device does not re-request, but it
+  silently ignores the answer: its clock stays at uptime since 1970 (`t0` on
+  the next connect equals uptime), so anything time-based, such as night mode,
+  never fires. With it, the next connect's `t0` is within ~30 ms of real time.
 - **First adopt** arrives with `x-mode:0` and `x-token` = a device-chosen UUID
   (not the adopt `token` we sent); reconnects are expected to use `x-mode:1`+`x-key`.
 - Dial-back headers seen: `x-adopted:false`, `x-sysid:aea6`, `x-type`,

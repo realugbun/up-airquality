@@ -316,6 +316,17 @@ async fn send_request(
     Ok(())
 }
 
+/// Head of a response to a device request. The device ignores a response
+/// without a success code: a `timeSync` answer lacking one leaves its clock at
+/// 1970, and night mode never starts.
+fn response_head(id: &str, action: &str) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": now_ms(), "id": id,
+        "type": "response", "action": action,
+        "errorCode": 0, "error": "Success [0]",
+    })
+}
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
 
 async fn on_binary(
@@ -343,10 +354,7 @@ async fn on_binary(
         ("timeSync", _) | (_, "timeSync") => {
             let t0 = msg.body.get("t0").cloned().unwrap_or(serde_json::json!(0));
             let now = now_ms();
-            let head = serde_json::json!({
-                "timestamp": now, "id": msg.id().unwrap_or(""),
-                "type": "response", "action": "timeSync",
-            });
+            let head = response_head(msg.id().unwrap_or(""), "timeSync");
             let body = serde_json::json!({ "t0": t0, "t1": now, "t2": now });
             ws.send(Message::Binary(encode_message(&head, &body)?))
                 .await?;
@@ -366,10 +374,7 @@ async fn on_binary(
         }
         _ => {
             if msg.msg_type() == Some("request") {
-                let head = serde_json::json!({
-                    "timestamp": now_ms(), "id": msg.id().unwrap_or(""),
-                    "type": "response", "action": action,
-                });
+                let head = response_head(msg.id().unwrap_or(""), action);
                 ws.send(Message::Binary(encode_message(
                     &head,
                     &serde_json::json!({}),
