@@ -33,7 +33,7 @@ use crate::control::{parse_brightness, Command, Controls, DayTime, NightMode, Ri
 use crate::model::Reading;
 use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
-use rumqttc::{AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS};
+use rumqttc::{AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS, SubscribeFilter};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -98,13 +98,41 @@ const NIGHT_BRIGHTNESS: &str = "night_brightness";
 /// What Home Assistant's text entity accepts for a night mode time.
 const TIME_PATTERN: &str = "^([01]?[0-9]|2[0-3]):[0-5][0-9]$";
 
-/// Commands waiting to be sent; more than this and new ones are dropped.
-const COMMAND_QUEUE: usize = 32;
+/// Work waiting for the command worker; more than this and new work is dropped.
+const WORK_QUEUE: usize = 64;
 
-/// Commands for one sensor: (sensor id, commands in order).
-type Commands = (String, Vec<Command>);
+/// A change asked for on a `/set` topic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    RingBrightness(u8),
+    RingMetric(RingMetric),
+    NightEnabled(bool),
+    NightStart(DayTime),
+    NightEnd(DayTime),
+    NightBrightness(u8),
+    Locate,
+}
 
-/// Last applied settings for one sensor.
+/// Work for the command worker, handled one at a time in arrival order.
+#[derive(Debug, PartialEq)]
+enum Work {
+    /// A setting stored on the broker, delivered when we subscribe. `id` is
+    /// the sensor, if it has connected already.
+    Saved {
+        slug: String,
+        id: Option<String>,
+        setting: Command,
+    },
+    /// A command from MQTT.
+    Change { id: String, change: Change },
+    /// The sensor (re)connected: send it the time zone and saved settings.
+    Connected(String),
+    /// A reading arrived: resend the time zone if the UTC offset changed.
+    Tick(String),
+}
+
+/// Settings a sensor has accepted. The sensor never reports them, so these
+/// are also what is sent again when it reconnects.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Settings {
     brightness: Option<u8>,
@@ -126,6 +154,50 @@ impl Settings {
             cmds.push(Command::NightMode(n));
         }
         cmds
+    }
+
+    /// The command for `change`. Night mode goes to the sensor as one block,
+    /// so a change to one field is merged into the accepted night mode.
+    fn command_for(&self, change: Change) -> Command {
+        let night = |edit: &dyn Fn(&mut NightMode)| {
+            let mut n = self.night.unwrap_or_default();
+            edit(&mut n);
+            Command::NightMode(n)
+        };
+        match change {
+            Change::RingBrightness(b) => Command::RingBrightness(b),
+            Change::RingMetric(m) => Command::RingMetric(m),
+            Change::NightEnabled(on) => night(&|n| n.enabled = on),
+            Change::NightStart(t) => night(&|n| n.start = t),
+            Change::NightEnd(t) => night(&|n| n.end = t),
+            Change::NightBrightness(b) => night(&|n| n.brightness = b),
+            Change::Locate => Command::Locate,
+        }
+    }
+
+    /// Record a setting the sensor accepted.
+    fn record(&mut self, cmd: Command) {
+        match cmd {
+            Command::RingBrightness(b) => self.brightness = Some(b),
+            Command::RingMetric(m) => self.metric = Some(m),
+            Command::NightMode(n) => self.night = Some(n),
+            Command::Timezone(_) | Command::Locate => {}
+        }
+    }
+
+    /// Take a setting stored on the broker, unless this one is known already
+    /// (then ours is newer). Returns whether it was taken.
+    fn restore(&mut self, cmd: Command) -> bool {
+        let known = match cmd {
+            Command::RingBrightness(_) => self.brightness.is_some(),
+            Command::RingMetric(_) => self.metric.is_some(),
+            Command::NightMode(_) => self.night.is_some(),
+            Command::Timezone(_) | Command::Locate => return false,
+        };
+        if !known {
+            self.record(cmd);
+        }
+        !known
     }
 }
 
@@ -412,14 +484,10 @@ async fn run(
     let mut latest: BTreeMap<String, Reading> = BTreeMap::new();
     // Sensor ids by topic slug (commands arrive addressed by slug).
     let mut ids: BTreeMap<String, String> = BTreeMap::new();
-    // Last applied settings by slug, from the retained topics.
-    let mut settings: BTreeMap<String, Settings> = BTreeMap::new();
-    // UTC offset last sent, by sensor id.
-    let mut zones: BTreeMap<String, i32> = BTreeMap::new();
-    // One worker sends every command, so they reach the sensor in the order
-    // they arrived.
-    let (commands, queue) = mpsc::channel::<Commands>(COMMAND_QUEUE);
-    tokio::spawn(send_commands(client.clone(), controls.clone(), queue));
+    // One worker owns the sensors' settings and sends every command, so
+    // commands reach the sensor in the order they arrived.
+    let (work, queue) = mpsc::channel::<Work>(WORK_QUEUE);
+    tokio::spawn(Worker::new(client.clone(), controls.clone()).run(queue));
     let mut backoff = Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -427,11 +495,11 @@ async fn run(
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     tracing::info!("connected to MQTT broker");
                     backoff = Duration::from_secs(1);
-                    let _ = client.try_publish(format!("{BASE}/status"), QoS::AtLeastOnce, true, "online");
-                    let _ = client.try_subscribe(&ha_status, QoS::AtLeastOnce);
-                    for leaf in ["+/set", RING_BRIGHTNESS, RING_METRIC, NIGHT_MODE] {
-                        let _ = client.try_subscribe(format!("{BASE}/+/{leaf}"), QoS::AtLeastOnce);
-                    }
+                    let connections = ids
+                        .values()
+                        .map(|id| (id.clone(), controls.is_connected(id)))
+                        .collect();
+                    tokio::spawn(on_connect(client.clone(), ha_status.clone(), connections));
                     for (id, reading) in &latest {
                         announce(&client, &prefix, id);
                         publish_state(&client, id, reading);
@@ -447,9 +515,8 @@ async fn run(
                     }
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) => {
-                    let connected = |id: &str| controls.is_connected(id);
-                    if let Some(work) = on_publish(&ids, &mut settings, connected, &p.topic, &p.payload, p.retain) {
-                        queue_commands(&commands, work);
+                    if let Some(w) = on_publish(&ids, &p.topic, &p.payload, p.retain) {
+                        queue_work(&work, w);
                     }
                 }
                 Ok(_) => {}
@@ -464,35 +531,20 @@ async fn run(
                     if !latest.contains_key(&id) {
                         announce(&client, &prefix, &id);
                     }
-                    let offset = local_offset_minutes();
-                    if zones.get(&id).is_some_and(|sent| *sent != offset) {
-                        tracing::info!(sensor = %id, offset, "UTC offset changed; updating the sensor");
-                        zones.insert(id.clone(), offset);
-                        queue_commands(&commands, (id.clone(), vec![Command::Timezone(offset)]));
-                    }
                     publish_state(&client, &id, &reading);
                     ids.insert(slug(&id), id.clone());
+                    // Dropped if the queue is full; the next reading retries.
+                    let _ = work.try_send(Work::Tick(id.clone()));
                     latest.insert(id, reading);
                 }
                 Some(Msg::Connection(id, connected)) => {
-                    let payload = if connected { "online" } else { "offline" };
-                    if let Err(e) = client.try_publish(topic(&id, "connection"), QoS::AtLeastOnce, true, payload) {
+                    // A state lost during a broker outage is restated on reconnect.
+                    if let Err(e) = client.try_publish(topic(&id, "connection"), QoS::AtLeastOnce, true, online(connected)) {
                         tracing::debug!(error = %e, "MQTT connection state not queued");
                     }
-                    let key = slug(&id);
-                    ids.insert(key.clone(), id.clone());
+                    ids.insert(slug(&id), id.clone());
                     if connected {
-                        let offset = local_offset_minutes();
-                        zones.insert(id.clone(), offset);
-                        let mut cmds = vec![Command::Timezone(offset)];
-                        let saved = settings.get(&key).map(Settings::commands).unwrap_or_default();
-                        if !saved.is_empty() {
-                            tracing::info!(sensor = %id, "re-applying saved settings");
-                        }
-                        cmds.extend(saved);
-                        queue_commands(&commands, (id, cmds));
-                    } else {
-                        zones.remove(&id);
+                        queue_work(&work, Work::Connected(id));
                     }
                 }
                 None => break,
@@ -501,45 +553,76 @@ async fn run(
     }
 }
 
-/// A message on one of our own topics. A retained setting is remembered; a
-/// command is returned for sending, as is a retained setting that arrived after
-/// its sensor connected (it missed the re-apply on connect).
+fn online(connected: bool) -> &'static str {
+    if connected {
+        "online"
+    } else {
+        "offline"
+    }
+}
+
+/// After every broker (re)connect: mark the bridge online, subscribe (stored
+/// settings before commands, so they are known first) and restate each
+/// sensor's connection, which may have changed while the broker was away.
+/// Awaited in its own task: the client's queue can still be full of readings
+/// from the outage, and none of this may be dropped.
+async fn on_connect(client: AsyncClient, ha_status: String, connections: Vec<(String, bool)>) {
+    let result = async {
+        client
+            .publish(format!("{BASE}/status"), QoS::AtLeastOnce, true, "online")
+            .await?;
+        let filters = [RING_BRIGHTNESS, RING_METRIC, NIGHT_MODE, "+/set"]
+            .map(|leaf| SubscribeFilter::new(format!("{BASE}/+/{leaf}"), QoS::AtLeastOnce));
+        client.subscribe_many(filters).await?;
+        client.subscribe(ha_status, QoS::AtLeastOnce).await?;
+        for (id, connected) in connections {
+            client
+                .publish(
+                    topic(&id, "connection"),
+                    QoS::AtLeastOnce,
+                    true,
+                    online(connected),
+                )
+                .await?;
+        }
+        Ok::<_, rumqttc::ClientError>(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "MQTT setup after connect failed");
+    }
+}
+
+/// Turn a message on one of our own topics into work: a stored setting
+/// (delivered on subscribe) or a command.
 fn on_publish(
     ids: &BTreeMap<String, String>,
-    settings: &mut BTreeMap<String, Settings>,
-    connected: impl Fn(&str) -> bool,
     topic: &str,
     payload: &[u8],
     retain: bool,
-) -> Option<Commands> {
+) -> Option<Work> {
     let (sensor, leaf, set) = parse_topic(topic)?;
     let payload = String::from_utf8_lossy(payload);
     if !set {
-        let s = settings.entry(sensor.to_string()).or_default();
-        let first = match leaf {
-            RING_BRIGHTNESS => {
-                let first = s.brightness.is_none();
-                s.brightness = parse_brightness(&payload);
-                first.then_some(s.brightness?).map(Command::RingBrightness)
-            }
-            RING_METRIC => {
-                let first = s.metric.is_none();
-                s.metric = RingMetric::from_label(&payload);
-                first.then_some(s.metric?).map(Command::RingMetric)
-            }
-            NIGHT_MODE => {
-                let first = s.night.is_none();
-                s.night = serde_json::from_str::<Value>(&payload)
-                    .ok()
-                    .and_then(|v| NightMode::from_json(&v));
-                first.then_some(s.night?).map(Command::NightMode)
-            }
-            _ => None,
-        };
         // Our own state updates come back with the retain flag clear; only a
-        // stored value delivered on subscribe can be one the sensor lacks.
-        let id = ids.get(sensor).filter(|id| retain && connected(id))?;
-        return first.map(|cmd| (id.clone(), vec![cmd]));
+        // stored value delivered on subscribe is news.
+        if !retain {
+            return None;
+        }
+        let setting = match leaf {
+            RING_BRIGHTNESS => parse_brightness(&payload).map(Command::RingBrightness),
+            RING_METRIC => RingMetric::from_label(&payload).map(Command::RingMetric),
+            NIGHT_MODE => serde_json::from_str::<Value>(&payload)
+                .ok()
+                .and_then(|v| NightMode::from_json(&v))
+                .map(Command::NightMode),
+            _ => None,
+        }?;
+        return Some(Work::Saved {
+            slug: sensor.to_string(),
+            id: ids.get(sensor).cloned(),
+            setting,
+        });
     }
     if retain {
         // A retained command would replay on every reconnect.
@@ -550,34 +633,25 @@ fn on_publish(
         tracing::warn!(%topic, "command for a sensor that has not connected");
         return None;
     };
-    let cmd = match leaf {
-        RING_BRIGHTNESS => parse_brightness(&payload).map(Command::RingBrightness),
-        RING_METRIC => RingMetric::from_label(&payload).map(Command::RingMetric),
-        LOCATE => Some(Command::Locate),
-        NIGHT_MODE | NIGHT_START | NIGHT_END | NIGHT_BRIGHTNESS => {
-            // Night mode goes to the sensor as one block, so each change is
-            // merged into the latest wanted state (not only the applied one,
-            // or two quick changes would undo each other).
-            let s = settings.entry(sensor.to_string()).or_default();
-            let mut n = s.night.unwrap_or_default();
-            let changed = match leaf {
-                NIGHT_MODE => parse_switch(&payload).map(|on| n.enabled = on),
-                NIGHT_START => DayTime::parse(&payload).map(|t| n.start = t),
-                NIGHT_END => DayTime::parse(&payload).map(|t| n.end = t),
-                _ => parse_brightness(&payload).map(|b| n.brightness = b),
-            };
-            changed.map(|()| {
-                s.night = Some(n);
-                Command::NightMode(n)
-            })
-        }
+    let change = match leaf {
+        RING_BRIGHTNESS => parse_brightness(&payload).map(Change::RingBrightness),
+        RING_METRIC => RingMetric::from_label(&payload).map(Change::RingMetric),
+        NIGHT_MODE => parse_switch(&payload).map(Change::NightEnabled),
+        NIGHT_START => DayTime::parse(&payload).map(Change::NightStart),
+        NIGHT_END => DayTime::parse(&payload).map(Change::NightEnd),
+        NIGHT_BRIGHTNESS => parse_brightness(&payload).map(Change::NightBrightness),
+        // Not any payload: clearing a retained topic publishes an empty one.
+        LOCATE => (payload == "PRESS").then_some(Change::Locate),
         _ => None,
     };
-    let Some(cmd) = cmd else {
+    let Some(change) = change else {
         tracing::warn!(%topic, %payload, "ignoring invalid command");
         return None;
     };
-    Some((id.clone(), vec![cmd]))
+    Some(Work::Change {
+        id: id.clone(),
+        change,
+    })
 }
 
 fn parse_switch(payload: &str) -> Option<bool> {
@@ -593,28 +667,116 @@ fn local_offset_minutes() -> i32 {
     jiff::ZonedDateTime::now().offset().seconds() / 60
 }
 
-fn queue_commands(queue: &mpsc::Sender<Commands>, work: Commands) {
+fn queue_work(queue: &mpsc::Sender<Work>, work: Work) {
     if let Err(e) = queue.try_send(work) {
-        tracing::warn!(error = %e, "command queue full; dropping command");
+        tracing::warn!(error = %e, "command queue full; dropping");
     }
 }
 
-/// Send queued commands one at a time, publishing each applied setting.
-async fn send_commands(
+/// Owns the sensors' settings and sends every command, one at a time. A
+/// setting is recorded only once the sensor accepts it, so a failed change is
+/// neither shown in Home Assistant nor sent again on reconnect.
+struct Worker {
     client: AsyncClient,
     controls: Arc<Controls>,
-    mut queue: mpsc::Receiver<Commands>,
-) {
-    while let Some((id, cmds)) = queue.recv().await {
-        for cmd in cmds {
-            match controls.send(&id, cmd).await {
-                Ok(()) => {
-                    tracing::info!(sensor = %id, ?cmd, "command applied");
+    /// Settings by sensor slug: accepted by the sensor, or stored on the broker.
+    settings: BTreeMap<String, Settings>,
+    /// UTC offset each sensor accepted, by sensor id.
+    zones: BTreeMap<String, i32>,
+}
+
+impl Worker {
+    fn new(client: AsyncClient, controls: Arc<Controls>) -> Self {
+        Self {
+            client,
+            controls,
+            settings: BTreeMap::new(),
+            zones: BTreeMap::new(),
+        }
+    }
+
+    async fn run(mut self, mut queue: mpsc::Receiver<Work>) {
+        while let Some(work) = queue.recv().await {
+            self.handle(work).await;
+        }
+    }
+
+    async fn handle(&mut self, work: Work) {
+        match work {
+            Work::Saved { slug, id, setting } => {
+                let taken = self.settings.entry(slug).or_default().restore(setting);
+                // Stored, but read after the sensor connected: it missed the
+                // re-apply on connect.
+                if let Some(id) = id.filter(|id| taken && self.controls.is_connected(id)) {
+                    self.send(&id, setting).await;
+                }
+            }
+            Work::Change { id, change } => {
+                let key = slug(&id);
+                let cmd = self
+                    .settings
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_default()
+                    .command_for(change);
+                if self.send(&id, cmd).await {
+                    self.settings.entry(key).or_default().record(cmd);
                     if let Some((leaf, value)) = setting_state(cmd) {
-                        let _ = client.try_publish(topic(&id, leaf), QoS::AtLeastOnce, true, value);
+                        let published = self
+                            .client
+                            .publish(topic(&id, leaf), QoS::AtLeastOnce, true, value)
+                            .await;
+                        if let Err(e) = published {
+                            tracing::warn!(sensor = %id, error = %e, "setting not published");
+                        }
                     }
                 }
-                Err(e) => tracing::warn!(sensor = %id, ?cmd, error = %e, "command failed"),
+            }
+            Work::Connected(id) => {
+                self.zones.remove(&id);
+                self.update_timezone(&id).await;
+                let saved = self
+                    .settings
+                    .get(&slug(&id))
+                    .map(Settings::commands)
+                    .unwrap_or_default();
+                if !saved.is_empty() {
+                    tracing::info!(sensor = %id, "re-applying saved settings");
+                }
+                for cmd in saved {
+                    self.send(&id, cmd).await;
+                }
+            }
+            Work::Tick(id) => {
+                let sent = self.zones.get(&id).copied();
+                if self.controls.is_connected(&id) && sent != Some(local_offset_minutes()) {
+                    if sent.is_some() {
+                        tracing::info!(sensor = %id, "UTC offset changed; updating the sensor");
+                    }
+                    self.update_timezone(&id).await;
+                }
+            }
+        }
+    }
+
+    /// Send this host's UTC offset. It is recorded only once accepted, so a
+    /// failure is retried on the next reading.
+    async fn update_timezone(&mut self, id: &str) {
+        let offset = local_offset_minutes();
+        if self.send(id, Command::Timezone(offset)).await {
+            self.zones.insert(id.to_string(), offset);
+        }
+    }
+
+    async fn send(&self, id: &str, cmd: Command) -> bool {
+        match self.controls.send(id, cmd).await {
+            Ok(()) => {
+                tracing::info!(sensor = %id, ?cmd, "command applied");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(sensor = %id, ?cmd, error = %e, "command failed");
+                false
             }
         }
     }
@@ -762,136 +924,120 @@ mod tests {
     }
 
     #[test]
-    fn handles_commands_and_retained_settings() {
+    fn turns_messages_into_work() {
         let ids = BTreeMap::from([("1c0b8b232f6d".to_string(), "1C0B8B232F6D".to_string())]);
-        let id = || "1C0B8B232F6D".to_string();
-        let mut settings = BTreeMap::new();
-        let on = |_: &str| true;
-        let off = |_: &str| false;
         let t = |leaf: &str| format!("up-airquality/1c0b8b232f6d/{leaf}");
-
-        // Commands are sent; retained or invalid ones and unknown sensors are not.
-        let set = t("ring_brightness/set");
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &set, b"40", false),
-            Some((id(), vec![Command::RingBrightness(40)]))
-        );
-        assert_eq!(on_publish(&ids, &mut settings, on, &set, b"40", true), None);
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &set, b"400", false),
-            None
-        );
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &t("locate/set"), b"PRESS", true),
-            None
-        );
-        let other = "up-airquality/aabbccddeeff/locate/set";
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, other, b"PRESS", false),
-            None
-        );
-
-        // A stored setting delivered on subscribe is applied if its sensor is
-        // already connected, once; otherwise it waits for the connect.
-        let state = t("ring_metric");
-        assert_eq!(
-            on_publish(&ids, &mut settings, off, &state, b"AQI", true),
-            None
-        );
-        assert_eq!(settings["1c0b8b232f6d"].metric, Some(RingMetric::Aqi));
-        let mut settings = BTreeMap::new();
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &state, b"AQI", true),
-            Some((id(), vec![Command::RingMetric(RingMetric::Aqi)]))
-        );
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &state, b"CO2", true),
-            None
-        );
-        assert_eq!(settings["1c0b8b232f6d"].metric, Some(RingMetric::Co2));
-
-        // Our own state update coming back (retain flag clear) is only stored.
-        let mut settings = BTreeMap::new();
-        let state = t("ring_brightness");
-        assert_eq!(
-            on_publish(&ids, &mut settings, on, &state, b"40", false),
-            None
-        );
-        assert_eq!(settings["1c0b8b232f6d"].brightness, Some(40));
-    }
-
-    #[test]
-    fn night_mode_changes_merge() {
-        let ids = BTreeMap::from([("1c0b8b232f6d".to_string(), "1C0B8B232F6D".to_string())]);
-        let mut settings = BTreeMap::new();
-        let on = |_: &str| true;
-        let t = |leaf: &str| format!("up-airquality/1c0b8b232f6d/{leaf}/set");
-        let night = |r: Option<Commands>| match r.unwrap().1[..] {
-            [Command::NightMode(n)] => n,
-            ref other => panic!("{other:?}"),
+        let change = |change| {
+            Some(Work::Change {
+                id: "1C0B8B232F6D".to_string(),
+                change,
+            })
         };
 
-        // Unset fields start from the defaults; each change builds on the
-        // previous one even before the sensor has confirmed it.
-        let n = night(on_publish(
-            &ids,
-            &mut settings,
-            on,
-            &t("night_start"),
-            b"23:15",
-            false,
-        ));
-        assert_eq!(n.start, DayTime::new(23, 15).unwrap());
-        assert_eq!(n.end, NightMode::default().end);
-        assert!(!n.enabled);
-        let n = night(on_publish(
-            &ids,
-            &mut settings,
-            on,
-            &t("night_end"),
-            b"07:00",
-            false,
-        ));
-        assert_eq!(n.start, DayTime::new(23, 15).unwrap());
-        assert_eq!(n.end, DayTime::new(7, 0).unwrap());
-        let n = night(on_publish(
-            &ids,
-            &mut settings,
-            on,
-            &t("night_mode"),
-            b"ON",
-            false,
-        ));
-        assert!(n.enabled);
-        let n = night(on_publish(
-            &ids,
-            &mut settings,
-            on,
-            &t("night_brightness"),
-            b"0",
-            false,
-        ));
-        assert_eq!((n.enabled, n.brightness), (true, 0));
-        for (leaf, bad) in [
-            ("night_start", "25:00"),
-            ("night_mode", "on"),
-            ("night_brightness", "101"),
+        // Commands for a known sensor; not retained, invalid or unknown ones.
+        let set = t("ring_brightness/set");
+        assert_eq!(
+            on_publish(&ids, &set, b"40", false),
+            change(Change::RingBrightness(40))
+        );
+        assert_eq!(on_publish(&ids, &set, b"40", true), None);
+        assert_eq!(on_publish(&ids, &set, b"400", false), None);
+        let other = "up-airquality/aabbccddeeff/locate/set";
+        assert_eq!(on_publish(&ids, other, b"PRESS", false), None);
+        for (leaf, payload, expected) in [
+            ("night_mode/set", "ON", Change::NightEnabled(true)),
+            (
+                "night_start/set",
+                "23:15",
+                Change::NightStart(DayTime::new(23, 15).unwrap()),
+            ),
+            (
+                "night_end/set",
+                "07:00",
+                Change::NightEnd(DayTime::new(7, 0).unwrap()),
+            ),
+            ("night_brightness/set", "0", Change::NightBrightness(0)),
+            ("locate/set", "PRESS", Change::Locate),
         ] {
             assert_eq!(
-                on_publish(&ids, &mut settings, on, &t(leaf), bad.as_bytes(), false),
-                None
+                on_publish(&ids, &t(leaf), payload.as_bytes(), false),
+                change(expected)
+            );
+        }
+        for (leaf, bad) in [
+            ("night_start/set", "25:00"),
+            ("night_mode/set", "on"),
+            ("night_brightness/set", "101"),
+            // Clearing a retained locate topic must not blink the LED.
+            ("locate/set", ""),
+        ] {
+            assert_eq!(
+                on_publish(&ids, &t(leaf), bad.as_bytes(), false),
+                None,
+                "{leaf}"
             );
         }
 
-        // The retained state is read back like the ring settings.
-        let mut settings = BTreeMap::new();
-        let state = "up-airquality/1c0b8b232f6d/night_mode";
-        let payload = n.to_json().to_string();
+        // Stored settings arrive retained; our own updates echo back without
+        // the flag and are ignored.
+        let n = NightMode::default().to_json().to_string();
         assert_eq!(
-            on_publish(&ids, &mut settings, on, state, payload.as_bytes(), true),
-            Some(("1C0B8B232F6D".to_string(), vec![Command::NightMode(n)]))
+            on_publish(&ids, &t("night_mode"), n.as_bytes(), true),
+            Some(Work::Saved {
+                slug: "1c0b8b232f6d".to_string(),
+                id: Some("1C0B8B232F6D".to_string()),
+                setting: Command::NightMode(NightMode::default()),
+            })
         );
-        assert_eq!(settings["1c0b8b232f6d"].night, Some(n));
+        assert_eq!(
+            on_publish(&ids, &t("night_mode"), n.as_bytes(), false),
+            None
+        );
+        assert_eq!(
+            on_publish(&BTreeMap::new(), &t("ring_metric"), b"AQI", true),
+            Some(Work::Saved {
+                slug: "1c0b8b232f6d".to_string(),
+                id: None,
+                setting: Command::RingMetric(RingMetric::Aqi),
+            })
+        );
+    }
+
+    #[test]
+    fn changes_build_on_accepted_settings() {
+        let mut s = Settings::default();
+        let night = |cmd| match cmd {
+            Command::NightMode(n) => n,
+            other => panic!("{other:?}"),
+        };
+
+        // Unset fields start from the defaults.
+        let start = s.command_for(Change::NightStart(DayTime::new(23, 15).unwrap()));
+        assert_eq!(night(start).start, DayTime::new(23, 15).unwrap());
+        assert_eq!(night(start).end, NightMode::default().end);
+        assert!(!night(start).enabled);
+
+        // Once accepted, the next change builds on it.
+        s.record(start);
+        let end = night(s.command_for(Change::NightEnd(DayTime::new(7, 0).unwrap())));
+        assert_eq!(end.start, DayTime::new(23, 15).unwrap());
+        assert_eq!(end.end, DayTime::new(7, 0).unwrap());
+
+        // A change the sensor did not accept is not built on.
+        let _failed = s.command_for(Change::NightEnabled(true));
+        assert!(!night(s.command_for(Change::NightBrightness(5))).enabled);
+
+        // A stored setting fills a gap but never replaces a known one.
+        let stored = NightMode {
+            enabled: true,
+            ..NightMode::default()
+        };
+        assert!(!s.restore(Command::NightMode(stored)));
+        assert_eq!(s.night, Some(night(start)));
+        assert!(s.restore(Command::RingBrightness(30)));
+        assert!(!s.restore(Command::RingBrightness(80)));
+        assert_eq!(s.brightness, Some(30));
+        assert!(!s.restore(Command::Locate));
     }
 
     #[test]

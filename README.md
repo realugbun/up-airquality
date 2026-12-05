@@ -203,7 +203,10 @@ UPAQ_MQTT_URL='mqtt://<user>:<password>@<broker>:1883' \
   `.../night_mode` and sent again whenever the sensor reconnects.
 - Night mode times are local time. The sensor has no time zone rules, so the
   bridge sends it this host's UTC offset (from `TZ` or `/etc/localtime`) on
-  every connect and again when it changes for DST. In a container, set `TZ`. Other MQTT clients can publish to
+  every connect and again when it changes for DST. In a container, set `TZ`
+  (for example `America/New_York`) and provide the zoneinfo database (the
+  `tzdata` package, or mount `/usr/share/zoneinfo`); without it the offset
+  falls back to UTC. Other MQTT clients can publish to
   `up-airquality/<mac>/<control>/set` as well.
 - Special characters in the user name or password must be percent-encoded in
   the URL (`@` → `%40`, `:` → `%3A`).

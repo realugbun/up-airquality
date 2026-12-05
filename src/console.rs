@@ -292,6 +292,12 @@ async fn send_request(
     id: &str,
     pending: &mut Pending,
 ) -> Result<()> {
+    // The caller timed out while this waited in the queue: it has reported a
+    // failure, so the sensor must not get the request after all.
+    if req.reply.is_closed() {
+        tracing::warn!(sensor = %id, action = req.action, "dropping request whose caller gave up");
+        return Ok(());
+    }
     let req_id = uuid::Uuid::new_v4().to_string();
     let head = serde_json::json!({
         "timestamp": now_ms(), "id": req_id,
@@ -361,7 +367,7 @@ async fn on_binary(
 
     match (action, name) {
         ("timeSync", _) | (_, "timeSync") => {
-            let t0 = msg.body.get("t0").cloned().unwrap_or(serde_json::json!(0));
+            let t0 = msg.body.get("t0").cloned();
             let now = now_ms();
             // The device asks again after every setConfig. Only the first
             // answer per connection sets its clock: when answers to a burst of
@@ -370,15 +376,17 @@ async fn on_binary(
             // and the clock jumps ~2^63 us ahead (seen on 1.0.12). Later
             // requests get an answer it ignores.
             let req_id = msg.id().unwrap_or("");
-            let head = if *clock_set {
-                ack_head(req_id, "timeSync")
-            } else {
-                *clock_set = true;
+            let sets_clock = !*clock_set && t0.is_some();
+            let head = if sets_clock {
                 response_head(req_id, "timeSync")
+            } else {
+                ack_head(req_id, "timeSync")
             };
+            let t0 = t0.unwrap_or(serde_json::json!(0));
             let body = serde_json::json!({ "t0": t0, "t1": now, "t2": now });
             ws.send(Message::Binary(encode_message(&head, &body)?))
                 .await?;
+            *clock_set |= sets_clock;
             tracing::info!("answered timeSync");
         }
         (_, "readingEvent") | ("readingEvent", _) => {
